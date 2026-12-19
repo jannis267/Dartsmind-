@@ -160,21 +160,43 @@
 
   // ───────────────────────── Kalibrierung
 
-  /** Vier Drähte außen am Doppelring, jeweils 90° versetzt. */
-  const CAL_TARGETS = [
-    { name: 'Draht zwischen 20 und 1', angle: 9 },
-    { name: 'Draht zwischen 6 und 10', angle: 99 },
-    { name: 'Draht zwischen 3 und 19', angle: 189 },
-    { name: 'Draht zwischen 11 und 14', angle: 279 },
-  ].map((t) => Object.assign(t, pointAt(t.angle, R.doubleOut)));
+  /** Beschriftung des Drahts zwischen zwei Segmenten bei Winkel 9 + 18·k Grad. */
+  function wireName(angle) {
+    const k = Math.round((angle - 9) / 18);
+    return 'Draht zwischen ' + ORDER[((k % 20) + 20) % 20] + ' und ' + ORDER[(((k + 1) % 20) + 20) % 20];
+  }
+
+  /** Außen am Doppelring. Die ersten vier ergeben die Grundkalibrierung, alle acht die genaue. */
+  const CAL_TARGETS = [9, 99, 189, 279, 63, 153, 243, 333].map((angle) =>
+    Object.assign({ name: wireName(angle), angle }, pointAt(angle, R.doubleOut)));
 
   const SIDE_VECTORS = { top: [0, 1], right: [1, 0], bottom: [0, -1], left: [-1, 0] };
 
-  /** imagePoints: 4 × {x,y} (normiert 0..1). side: auto|top|right|bottom|left */
-  function makeCalibration(imagePoints, side) {
-    if (imagePoints.length !== CAL_TARGETS.length) return null;
-    const h = solveHomography(imagePoints, CAL_TARGETS.map((t) => ({ x: t.x, y: t.y })));
+  /** Größe eines Bildpunktes auf der Scheibe in mm (Mittel aus Breite und Höhe) an der Bildstelle (nx, ny). */
+  function mmPerPixel(h, w, hgt, nx, ny) {
+    const a = applyH(h, nx, ny), b = applyH(h, nx + 1 / w, ny), c = applyH(h, nx, ny + 1 / hgt);
+    return (Math.hypot(a.x - b.x, a.y - b.y) + Math.hypot(a.x - c.x, a.y - c.y)) / 2;
+  }
+
+  /** Bildpunktgröße im Scheibenmittelpunkt für ein Analysebild der Größe w × h. */
+  function boardPixelSize(cal, w, h) {
+    const inv = invertH(cal.h);
+    if (!inv) return 1;
+    const c = applyH(inv, 0, 0);
+    return mmPerPixel(cal.h, w, h, c.x, c.y);
+  }
+
+  /** imagePoints: 4 bis 8 × {x,y} (normiert 0..1), in der Reihenfolge von CAL_TARGETS. side: auto|top|right|bottom|left. */
+  function makeCalibration(imagePoints, side, zoom) {
+    const n = imagePoints.length;
+    if (n < 4 || n > CAL_TARGETS.length) return null;
+    const targets = CAL_TARGETS.slice(0, n);
+    const h = solveHomography(imagePoints, targets.map((t) => ({ x: t.x, y: t.y })));
     if (!h) return null;
+    // Passgenauigkeit: Abweichung (mm) zwischen Sollpunkt und abgebildetem Punkt. Bei genau 4 Punkten immer ~0.
+    let sum = 0;
+    imagePoints.forEach((p, i) => { const r = applyH(h, p.x, p.y); sum += Math.pow(r.x - targets[i].x, 2) + Math.pow(r.y - targets[i].y, 2); });
+    const rms = Math.sqrt(sum / n);
     let dir = SIDE_VECTORS[side] || [0, -1];
     if (!SIDE_VECTORS[side]) {
       const near = applyH(h, 0.5, 0.9);
@@ -186,7 +208,7 @@
     return {
       h, toward: { x: dir[0], y: dir[1] },
       imagePoints: imagePoints.map((p) => ({ x: p.x, y: p.y })),
-      side: side || 'auto', thumb: null, createdAt: Date.now(),
+      side: side || 'auto', thumb: null, createdAt: Date.now(), n, rms, zoom: zoom || null,
     };
   }
 
@@ -426,17 +448,21 @@
     return count ? sum / count : 0;
   }
 
+  /**
+   * Erkennt neu eingesteckte Pfeile per Differenzbild.
+   * Referenz und Auswertebild sind Mittelwerte mehrerer Bilder (weniger Rauschen). Flächen- und Rundungswerte
+   * gelten für 320 Pixel Breite und werden mit der echten Bildbreite skaliert.
+   */
   class Detector {
     constructor() {
       this.cameraId = 1;
       this.cfg = {
         diffThreshold: 28, motionThreshold: 20, motionFraction: 0.002, stableFrames: 6,
-        minArea: 45, maxArea: 5000, largeChangeFraction: 0.06, rebaselineAfterStableFrames: 40,
+        minArea: 45, maxArea: 5000, largeChangeFraction: 0.06, rebaselineAfterStableFrames: 40, refFrames: 4,
       };
       this.timeConverter = (t) => t;
       this.onEvent = null;
       this.calibration = null;
-      this.known = [];
       this._reset();
       this._lastMovedWarning = -1e9;
     }
@@ -448,6 +474,8 @@
       this.stable = 0;
       this.sawMotion = false;
       this.pendingLarge = false;
+      this.acc = null;
+      this.accN = 0;
     }
 
     setCalibration(cal) { this.calibration = cal; this._reset(); }
@@ -456,30 +484,57 @@
     get knownCount() { return this.known.length; }
     _emit(e) { if (this.onEvent) this.onEvent(e); }
 
+    _accAdd(frame) {
+      if (!this.acc || this.acc.length !== frame.px.length) { this.acc = new Uint16Array(frame.px.length); this.accN = 0; }
+      const a = this.acc, p = frame.px;
+      for (let i = 0; i < p.length; i++) a[i] += p[i];
+      this.accN++;
+    }
+    _accReset() { this.accN = 0; if (this.acc) this.acc.fill(0); }
+    _accFrame(frame) {
+      if (!this.accN || !this.acc) return frame;
+      const n = this.accN, out = new Uint8Array(this.acc.length);
+      for (let i = 0; i < out.length; i++) out[i] = Math.round(this.acc[i] / n);
+      return { w: frame.w, h: frame.h, px: out, ts: frame.ts };
+    }
+
     process(frame) {
       const cal = this.calibration;
       if (!cal) return;
       const cfg = this.cfg;
-      const ref = this.reference, prev = this.previous;
-      if (!ref || !prev || ref.w !== frame.w || ref.h !== frame.h) {
-        this.reference = frame; this.previous = frame;
+      if (this.reference && (this.reference.w !== frame.w || this.reference.h !== frame.h)) this._reset();
+
+      if (!this.reference) {
+        // Referenzbild aus mehreren ruhigen Bildern mitteln
+        if (this.previous && this._changedFraction(this.previous, frame, cfg.motionThreshold) > cfg.motionFraction) this._accReset();
+        this._accAdd(frame);
+        this.previous = frame;
+        if (this.accN >= cfg.refFrames) { this.reference = this._accFrame(frame); this._accReset(); }
         return;
       }
-      const moving = this._changedFraction(prev, frame, cfg.motionThreshold) > cfg.motionFraction;
+
+      const moving = this._changedFraction(this.previous, frame, cfg.motionThreshold) > cfg.motionFraction;
       this.previous = frame;
-      if (moving) { this.stable = 0; this.sawMotion = true; return; }
+      if (moving) { this.stable = 0; this.sawMotion = true; this._accReset(); return; }
       this.stable += 1;
+      const accLimit = this.pendingLarge ? cfg.rebaselineAfterStableFrames : cfg.stableFrames;
+      if (this.stable >= 2 && this.stable <= accLimit) this._accAdd(frame);
 
       if (this.pendingLarge && this.stable === cfg.rebaselineAfterStableFrames) {
-        this.reference = frame;
+        // Dauerhafte große Änderung (Licht, Kamera angestoßen): neu referenzieren
+        const avg = this._accFrame(frame);
+        this._accReset();
+        this.reference = avg;
         this.known = [];
         this.pendingLarge = false;
-        this._maybeMoved(frame, cal, true);
+        this._maybeMoved(avg, cal, true);
         return;
       }
       if (this.stable === cfg.stableFrames && this.sawMotion) {
         this.sawMotion = false;
-        this._evaluate(frame, ref, cal);
+        const avg = this._accFrame(frame);
+        this._accReset();
+        this._evaluate(avg, this.reference, cal);
       }
     }
 
@@ -497,23 +552,27 @@
     _evaluate(frame, ref, cal) {
       const cfg = this.cfg;
       const w = frame.w, h = frame.h, count = w * h;
+      const sc2 = Math.pow(w / 320, 2);
+      const diff = new Uint8Array(count);
       const mask = new Uint8Array(count);
       let changed = 0;
       for (let i = 0; i < count; i++) {
-        if (Math.abs(frame.px[i] - ref.px[i]) > cfg.diffThreshold) { mask[i] = 1; changed++; }
+        const d = Math.abs(frame.px[i] - ref.px[i]);
+        diff[i] = d > 255 ? 255 : d;
+        if (d > cfg.diffThreshold) { mask[i] = 1; changed++; }
       }
       if (changed / count > cfg.largeChangeFraction) { this.pendingLarge = true; return; }
       this.pendingLarge = false;
 
       const cleaned = this._erode(mask, w, h);
-      const blobs = this._blobs(cleaned, w, h, cfg.maxArea * 2)
-        .filter((b) => b.pixels.length >= cfg.minArea && b.pixels.length <= cfg.maxArea)
+      const blobs = this._blobs(cleaned, w, h, Math.round(cfg.maxArea * sc2 * 2))
+        .filter((b) => b.pixels.length >= cfg.minArea * sc2 && b.pixels.length <= cfg.maxArea * sc2)
         .sort((a, b) => b.pixels.length - a.pixels.length);
 
       let removals = 0;
       const accepted = [];
       for (const blob of blobs) {
-        const k = this._knownIndex(blob);
+        const k = this._knownIndex(blob, Math.sqrt(sc2));
         if (k >= 0) {
           const ratio = blob.pixels.length / Math.max(1, this.known[k].area);
           if (ratio < 1.5) { this.known.splice(k, 1); removals++; continue; }
@@ -526,14 +585,15 @@
       if (removals > 0) this._emit({ type: 'removed', remaining: this.known.length });
 
       for (const item of accepted) {
-        const tip = this.estimateTip(item.blob, w, h, cal);
+        const grown = this._grow(item.blob.pixels, mask, w, h);
+        const tip = this.estimateTip(item.blob, w, h, cal, diff, grown);
         if (!tip) continue;
         let conf = tip.confidence;
         if (item.overlap) conf *= 0.7;
         this.known.push({ minX: item.blob.minX, maxX: item.blob.maxX, minY: item.blob.minY, maxY: item.blob.maxY, area: item.blob.pixels.length });
         this._emit({
           type: 'obs',
-          obs: { cam: this.cameraId, x: tip.x, y: tip.y, conf, ts: this.timeConverter(frame.ts), area: item.blob.pixels.length, overlap: item.overlap },
+          obs: { cam: this.cameraId, x: tip.x, y: tip.y, conf, ts: this.timeConverter(frame.ts), area: item.blob.pixels.length, overlap: item.overlap, dx: tip.dx, dy: tip.dy },
         });
       }
       if (accepted.length === 0 && removals === 0) this._maybeMoved(frame, cal, false);
@@ -551,8 +611,8 @@
       }
     }
 
-    _knownIndex(blob) {
-      const pad = 4;
+    _knownIndex(blob, scale) {
+      const pad = 4 * scale;
       const cx = (blob.minX + blob.maxX) / 2, cy = (blob.minY + blob.maxY) / 2;
       for (let i = 0; i < this.known.length; i++) {
         const k = this.known[i];
@@ -561,48 +621,76 @@
       return -1;
     }
 
-    /** Spitze = Punkt des Objekts, der der Kamera in der Scheibenebene am nächsten liegt. */
-    estimateTip(blob, w, h, cal) {
-      const n = blob.pixels.length;
-      if (!n) return null;
-      const c = cal.toward;
-      const proj = new Array(n);
-      for (let i = 0; i < n; i++) {
-        const p = blob.pixels[i];
-        const b = applyH(cal.h, ((p % w) + 0.5) / w, (Math.floor(p / w) + 0.5) / h);
-        proj[i] = { s: b.x * c.x + b.y * c.y, x: b.x, y: b.y };
+    /** Macht die Erosion (1 Pixel) rückgängig, damit die Kanten für die Spitzenbestimmung stimmen. */
+    _grow(pixels, mask, w, h) {
+      const seen = new Uint8Array(w * h);
+      for (const p of pixels) seen[p] = 1;
+      const out = pixels.slice();
+      for (const p of pixels) {
+        const x = p % w, y = (p - x) / w;
+        if (x > 0 && mask[p - 1] && !seen[p - 1]) { seen[p - 1] = 1; out.push(p - 1); }
+        if (x < w - 1 && mask[p + 1] && !seen[p + 1]) { seen[p + 1] = 1; out.push(p + 1); }
+        if (y > 0 && mask[p - w] && !seen[p - w]) { seen[p - w] = 1; out.push(p - w); }
+        if (y < h - 1 && mask[p + w] && !seen[p + w]) { seen[p + w] = 1; out.push(p + w); }
       }
-      proj.sort((a, b) => b.s - a.s);
-      const k = Math.max(4, Math.floor(n / 25));
-      let sx = 0, sy = 0;
-      for (let i = 0; i < k; i++) { sx += proj[i].x; sy += proj[i].y; }
-      const x = sx / k, y = sy / k;
-      let conf = 0.95;
-      if (n < 90) conf *= 0.7;
-      if (n > 3000) conf *= 0.75;
-      conf *= this._elongation(blob, w);
-      if (Math.hypot(x, y) > R.doubleOut + 8) conf *= 0.4;
-      return { x, y, confidence: Math.max(0.05, Math.min(0.99, conf)) };
+      return out;
     }
 
-    _elongation(blob, w) {
-      const n = blob.pixels.length;
-      let mx = 0, my = 0;
-      for (const p of blob.pixels) { mx += p % w; my += Math.floor(p / w); }
-      mx /= n; my /= n;
-      let sxx = 0, syy = 0, sxy = 0;
-      for (const p of blob.pixels) {
-        const dx = (p % w) - mx, dy = Math.floor(p / w) - my;
-        sxx += dx * dx; syy += dy * dy; sxy += dx * dy;
+    /**
+     * Spitze = vorderster Punkt des Pfeils in Richtung Kamera, gemessen in der Scheibenebene.
+     * Schaft und Flight ragen vor die Scheibe und landen in der Projektion auf der kameraabgewandten Seite.
+     * Die Blickrichtung ergibt sich aus der Hauptachse des Pfeils, sonst aus der Kamerarichtung der Kalibrierung.
+     */
+    estimateTip(blob, w, h, cal, diff, pixels) {
+      pixels = pixels || blob.pixels;
+      const n = pixels.length;
+      if (!n) return null;
+      const toward = cal.toward;
+      const P = new Array(n);
+      let sw = 0, mx = 0, my = 0;
+      for (let i = 0; i < n; i++) {
+        const p = pixels[i];
+        const b = applyH(cal.h, ((p % w) + 0.5) / w, (Math.floor(p / w) + 0.5) / h);
+        const wt = diff ? Math.max(1, diff[p]) : 1;
+        P[i] = { x: b.x, y: b.y, w: wt };
+        sw += wt; mx += b.x * wt; my += b.y * wt;
       }
-      sxx /= n; syy /= n; sxy /= n;
-      const tr = sxx + syy, det = sxx * syy - sxy * sxy;
-      const disc = Math.sqrt(Math.max(0, tr * tr / 4 - det));
-      const l1 = tr / 2 + disc, l2 = Math.max(1e-6, tr / 2 - disc);
+      mx /= sw; my /= sw;
+      let sxx = 0, syy = 0, sxy = 0;
+      for (const q of P) { const ax = q.x - mx, ay = q.y - my; sxx += q.w * ax * ax; syy += q.w * ay * ay; sxy += q.w * ax * ay; }
+      sxx /= sw; syy /= sw; sxy /= sw;
+      const tr = sxx + syy, det = sxx * syy - sxy * sxy, disc = Math.sqrt(Math.max(0, tr * tr / 4 - det));
+      const l1 = tr / 2 + disc, l2 = Math.max(1e-9, tr / 2 - disc);
       const ratio = Math.sqrt(l1 / l2);
-      if (ratio >= 2.5) return 1.0;
-      if (ratio >= 1.6) return 0.85;
-      return 0.65;
+
+      let ux = 1, uy = 0;
+      if (Math.abs(sxy) > 1e-12) { ux = l1 - syy; uy = sxy; } else if (syy > sxx) { ux = 0; uy = 1; }
+      const ul = Math.hypot(ux, uy) || 1; ux /= ul; uy /= ul;
+      let dx = toward.x, dy = toward.y;
+      if (ratio >= 2.2) {
+        if (ux * toward.x + uy * toward.y < 0) { ux = -ux; uy = -uy; }
+        if (ux * toward.x + uy * toward.y > 0.5) { dx = ux; dy = uy; }
+      }
+      const qx = -dy, qy = dx;   // quer zur Blickrichtung
+
+      const pxmm = mmPerPixel(cal.h, w, h, (blob.minX + blob.maxX + 1) / 2 / w, (blob.minY + blob.maxY + 1) / 2 / h);
+      const S = P.map((q) => q.x * dx + q.y * dy).sort((a, b) => b - a);
+      const sExt = S[Math.min(S.length - 1, Math.floor(S.length * 0.01))];
+      let lat = 0, lw = 0;
+      for (const q of P) {
+        if (q.x * dx + q.y * dy >= sExt - 2 * pxmm) { lat += (q.x * qx + q.y * qy) * q.w; lw += q.w; }
+      }
+      lat = lw ? lat / lw : (mx * qx + my * qy);
+      const sTip = sExt + 0.5 * pxmm;   // Kante liegt einen halben Bildpunkt vor dem äußersten Bildpunktmittelpunkt
+      const x = dx * sTip + qx * lat, y = dy * sTip + qy * lat;
+
+      const area = blob.pixels.length / Math.pow(w / 320, 2);
+      let conf = 0.95;
+      if (area < 90) conf *= 0.7;
+      if (area > 3000) conf *= 0.75;
+      conf *= ratio >= 2.5 ? 1.0 : ratio >= 1.6 ? 0.85 : 0.65;
+      if (Math.hypot(x, y) > R.doubleOut + 8) conf *= 0.4;
+      return { x, y, confidence: Math.max(0.05, Math.min(0.99, conf)), dx, dy };
     }
 
     _erode(mask, w, h) {
@@ -651,6 +739,37 @@
 
   // ───────────────────────── Fusion beider Kameras
 
+  /** Messunsicherheit (mm) bei voller Sicherheit: längs der Blickrichtung größer als quer dazu. */
+  const SIG_ALONG = 2.5;
+  const SIG_ACROSS = 1.2;
+
+  /** Präzisionsmatrix einer Beobachtung als {p00, p01, p11}. */
+  function obsPrecision(o) {
+    const s = Math.max(0.3, Math.min(1, o.conf));
+    const sa = SIG_ALONG / s, sc = SIG_ACROSS / s;
+    if (o.dx === undefined || o.dx === null) { const p = 2 / (sa * sa + sc * sc); return { p00: p, p01: 0, p11: p }; }
+    const ia = 1 / (sa * sa), ic = 1 / (sc * sc), k = ia - ic;
+    return { p00: ic + k * o.dx * o.dx, p01: k * o.dx * o.dy, p11: ic + k * o.dy * o.dy };
+  }
+
+  /** Nächstes andere Feld innerhalb der Messunsicherheit (oder null). */
+  function findAlternative(t, x, y, sigma) {
+    if (t.ring === 'miss' && Math.hypot(x, y) > R.doubleOut + 3 * sigma) return null;
+    const counts = {};
+    for (let k = 0; k < 8; k++) {
+      const a = k * Math.PI / 4;
+      const c = classify(x + sigma * Math.cos(a), y + sigma * Math.sin(a));
+      if (c.segment === t.segment && c.ring === t.ring) continue;
+      const key = c.segment + '|' + c.ring;
+      counts[key] = (counts[key] || 0) + 1;
+    }
+    let best = null, bn = 0;
+    for (const key of Object.keys(counts)) if (counts[key] > bn) { bn = counts[key]; best = key; }
+    if (!best) return null;
+    const [seg, ring] = best.split('|');
+    return { segment: Number(seg), ring };
+  }
+
   class Fuser {
     constructor() {
       this.window = 1200;          // ms
@@ -662,7 +781,7 @@
     }
 
     ingest(obs) {
-      if (!this.expectsTwo) { this._out(obs.x, obs.y, obs.conf, false); return; }
+      if (!this.expectsTwo) { this._out(obs.x, obs.y, obs.conf, false, this._single(obs)); return; }
       const idx = this.pending.findIndex((p) => p.obs.cam !== obs.cam && Math.abs(p.obs.ts - obs.ts) * 1000 < this.window);
       if (idx >= 0) {
         const other = this.pending.splice(idx, 1)[0];
@@ -673,30 +792,44 @@
       const entry = { obs };
       entry.timer = setTimeout(() => {
         const i = this.pending.indexOf(entry);
-        if (i >= 0) { this.pending.splice(i, 1); this._out(obs.x, obs.y, obs.conf * 0.85, false); }
+        if (i >= 0) { this.pending.splice(i, 1); this._out(obs.x, obs.y, obs.conf * 0.85, false, this._single(obs) * 1.1); }
       }, this.window);
       this.pending.push(entry);
     }
 
     reset() { this.pending.forEach((p) => clearTimeout(p.timer)); this.pending = []; }
 
-    _fuse(a, b) {
-      const d = Math.hypot(a.x - b.x, a.y - b.y);
-      if (d <= this.agreementMM) {
-        const wa = Math.max(0.05, a.conf), wb = Math.max(0.05, b.conf);
-        this._out((a.x * wa + b.x * wb) / (wa + wb), (a.y * wa + b.y * wb) / (wa + wb), Math.min(0.99, (a.conf + b.conf) / 2 + 0.12), false);
-      } else {
-        const best = a.conf >= b.conf ? a : b;
-        this._out(best.x, best.y, best.conf * 0.6, true);
-      }
+    _single(o) {
+      const s = Math.max(0.3, Math.min(1, o.conf));
+      return Math.sqrt((Math.pow(SIG_ALONG / s, 2) + Math.pow(SIG_ACROSS / s, 2)) / 2);
     }
 
-    _out(x, y, confidence, forceReview) {
-      let conf = confidence;
-      if (boundaryDistance(x, y) < 1.5) conf *= 0.8;
-      conf = Math.max(0.05, Math.min(0.99, conf));
+    /** Beide Kameras: jede ist quer zu ihrer Blickrichtung genau, längs dazu ungenau. Gewichtet nach Präzision. */
+    _fuse(a, b) {
+      const d = Math.hypot(a.x - b.x, a.y - b.y);
+      if (d > this.agreementMM) {
+        const best = a.conf >= b.conf ? a : b;
+        this._out(best.x, best.y, best.conf * 0.6, true, this._single(best));
+        return;
+      }
+      const A = obsPrecision(a), B = obsPrecision(b);
+      const m00 = A.p00 + B.p00, m01 = A.p01 + B.p01, m11 = A.p11 + B.p11;
+      const r0 = A.p00 * a.x + A.p01 * a.y + B.p00 * b.x + B.p01 * b.y;
+      const r1 = A.p01 * a.x + A.p11 * a.y + B.p01 * b.x + B.p11 * b.y;
+      const det = m00 * m11 - m01 * m01;
+      const x = (m11 * r0 - m01 * r1) / det, y = (-m01 * r0 + m00 * r1) / det;
+      const sigma = Math.sqrt((m11 / det + m00 / det) / 2);
+      this._out(x, y, Math.min(0.99, (a.conf + b.conf) / 2 + 0.12), false, sigma);
+    }
+
+    _out(x, y, confidence, forceReview, sigma) {
+      const conf = Math.max(0.05, Math.min(0.99, confidence));
       const t = classify(x, y, conf);
-      t.review = forceReview || conf < this.minConfidence;
+      t.sigma = Math.round(sigma * 100) / 100;
+      const alt = findAlternative(t, x, y, sigma);
+      if (alt) t.alt = alt;
+      // Zweifel am Draht: bei zwei Kameras nur als Hinweis, bei einer Kamera als Rückfrage
+      t.review = forceReview || conf < this.minConfidence || (!!alt && sigma >= 1.6);
       if (this.onThrow) this.onThrow(t);
     }
   }
@@ -704,7 +837,7 @@
   return {
     ORDER, R, RING_RADII, MODES, CRICKET_NUMBERS, CAL_TARGETS,
     angleDeg, pointAt, classify, makeThrow, score, isDouble, numberOf, label, boundaryDistance,
-    solveHomography, applyH, invertH, makeCalibration, suggestCheckout,
+    solveHomography, applyH, invertH, makeCalibration, mmPerPixel, boardPixelSize, wireName, suggestCheckout,
     Game, playerStats, Detector, Fuser, thumbnail, thumbDiff, meanLuma,
   };
 });

@@ -1,5 +1,5 @@
 /* Service Worker: App-Dateien offline verfügbar machen. Die Verbindung zwischen den Handys läuft nicht darüber. */
-const CACHE = 'dartvision-v1';
+const CACHE = 'dartvision-v2';
 const SHELL = ['./', 'index.html', 'style.css', 'engine.js', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
