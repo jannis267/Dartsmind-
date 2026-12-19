@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
+<title>DartVision</title>
+<meta name="description" content="Dartpfeile automatisch erkennen und zählen, mit zwei Handy-Kameras.">
+<meta name="theme-color" content="#0b0d12">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="DartVision">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <header id="bar" class="bar" hidden></header>
+  <main id="view"></main>
+</div>
+<div id="banner" class="banner" hidden></div>
+<div id="minicam" class="minicam" hidden>
+  <video id="mini1" playsinline muted autoplay></video>
+  <img id="mini2" class="remoteimg" alt="Kamera 2" hidden>
+</div>
+<video id="camvideo" playsinline muted autoplay></video>
+<div id="overlay" class="overlay" hidden></div>
+
+<noscript>DartVision braucht JavaScript.</noscript>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jsQR/1.4.0/jsQR.min.js"></script>
+<script src="engine.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
